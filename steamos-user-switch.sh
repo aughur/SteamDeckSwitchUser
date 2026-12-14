@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SteamOS Desktop User Switcher
-# All generated files and messages are in English.
 # Edit DESKTOP_USER below, then run from any existing administrator account:
 #   sudo bash ./steamos-user-switch.sh install
 # Other commands:
@@ -76,7 +75,12 @@ PY
 
 load_installed_settings() {
     [[ -f $BASE/managed-v1 && -f $BASE/settings ]] || die 'No managed installation was found.'
-    [[ $(stat -c '%u' "$BASE") == 0 ]] || die 'The installation directory is not owned by root.'
+    [[ -d $BASE && ! -L $BASE && $(stat -c '%u' "$BASE") == 0 ]] || die 'The installation directory is not owned by root or is a symlink.'
+    [[ ! -L $BASE/settings && $(stat -c '%u' "$BASE/settings") == 0 ]] || die 'Installed settings must be a regular root-owned file.'
+    local directory_mode settings_mode
+    directory_mode=$(stat -c '%a' "$BASE")
+    settings_mode=$(stat -c '%a' "$BASE/settings")
+    (( (8#$directory_mode & 8#022) == 0 && (8#$settings_mode & 8#022) == 0 )) || die 'Installed settings are writable by a non-root account.'
     # Only root can write this directory and its generated settings.
     source "$BASE/settings"
 }
@@ -105,6 +109,12 @@ user_launcher() {
 
 if [[ $ACTION == check ]]; then
     load_installed_settings
+    [[ -f $BASE/switch && -x $BASE/switch && ! -L $BASE/switch ]] || die 'The installed switch helper is missing or not executable. Run install again from the downloaded installer.'
+    [[ -r $BASE/return.sudoers ]] || die 'The return sudoers rule is missing. Run install again.'
+    systemctl is-active --quiet sddm.service || die 'SDDM is not active. Run the read-only diagnostic before changing display-manager configuration.'
+    for session in "$DESKTOP_SESSION" "$GAMING_SESSION"; do
+        [[ -f /usr/share/wayland-sessions/$session ]] || die "Configured session is missing after the update: $session"
+    done
     visudo -c
     systemctl is-enabled --quiet "$SERVICE" || die 'The boot reset service is not enabled.'
     runuser -u "$DESKTOP_USER" -- /usr/bin/sudo -n "$BASE/switch" check
@@ -140,6 +150,12 @@ if [[ $ACTION == uninstall ]]; then
     exit 0
 fi
 
+# Reinstallation can recover a missing helper without editing the downloaded
+# script again, provided the root-owned saved settings and marker survived.
+if [[ $DESKTOP_USER == USER_NAME && -f $BASE/managed-v1 && -f $BASE/settings ]]; then
+    load_installed_settings
+    printf 'Using installed desktop account: %s\n' "$DESKTOP_USER"
+fi
 [[ $DESKTOP_USER != USER_NAME ]] || die 'Set DESKTOP_USER near the top of this file to an existing Linux username.'
 for user in "$DESKTOP_USER" "$GAMING_USER"; do
     [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "Unsupported username: $user"
@@ -168,7 +184,7 @@ if [[ -e $BASE || -L $BASE ]]; then
         requested_gaming=$GAMING_USER
         requested_desktop_session=$DESKTOP_SESSION
         requested_gaming_session=$GAMING_SESSION
-        source "$BASE/settings"
+        load_installed_settings
         [[ $DESKTOP_USER == "$requested_desktop" && $GAMING_USER == "$requested_gaming" ]] || die 'Uninstall the existing configuration before changing users.'
         DESKTOP_SESSION=$requested_desktop_session
         GAMING_SESSION=$requested_gaming_session
@@ -218,24 +234,45 @@ stage=$(mktemp -d /run/steamos-user-switch.XXXXXX)
 chmod 700 "$stage"
 cp -p /etc/sudoers "$stage/sudoers.before"
 had_install=0
-if [[ -f $BASE/managed-v1 ]]; then
-    had_install=1
+had_base=0
+had_unit=0
+unit_was_enabled=$(systemctl is-enabled "$SERVICE" 2>/dev/null || true)
+if [[ -d $BASE ]]; then
+    had_base=1
     cp -a "$BASE" "$stage/previous-install"
+fi
+if [[ -f $BASE/managed-v1 ]]; then had_install=1; fi
+if [[ -f $UNIT ]]; then
+    had_unit=1
     cp -p "$UNIT" "$stage/unit.before"
 fi
 rollback() {
     trap - ERR
-    install -o root -g root -m 440 "$stage/sudoers.before" /etc/sudoers
-    if [[ $had_install == 1 ]]; then
-        cp -a "$stage/previous-install/." "$BASE/"
-        install -o root -g root -m 644 "$stage/unit.before" "$UNIT"
+    local restore_failed=0
+    install -o root -g root -m 440 "$stage/sudoers.before" /etc/sudoers || restore_failed=1
+    # Restore the exact previous directory, including previously missing files.
+    # Keep failed output in the private diagnostic directory for inspection.
+    if [[ -d $BASE ]]; then mv -- "$BASE" "$stage/failed-install" || restore_failed=1; fi
+    if [[ $had_base == 1 ]]; then
+        cp -a "$stage/previous-install" "$BASE" || restore_failed=1
+    fi
+    systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+    if [[ $had_unit == 1 ]]; then
+        install -o root -g root -m 644 "$stage/unit.before" "$UNIT" || restore_failed=1
     else
-        systemctl disable "$SERVICE" >/dev/null 2>&1 || true
-        rm -f -- "$UNIT"
-        rm -f -- "$BASE/switch" "$BASE/settings" "$BASE/return.sudoers" "$BASE/managed-v1"
+        rm -f -- "$UNIT" || restore_failed=1
     fi
     systemctl daemon-reload || true
-    printf '%s\n' 'Installation failed. The previous main sudoers file was restored. No session switch was requested.' >&2
+    case "$unit_was_enabled" in
+        enabled) systemctl enable "$SERVICE" >/dev/null 2>&1 || restore_failed=1 ;;
+        enabled-runtime) systemctl enable --runtime "$SERVICE" >/dev/null 2>&1 || restore_failed=1 ;;
+        *) systemctl disable "$SERVICE" >/dev/null 2>&1 || true ;;
+    esac
+    if [[ $restore_failed == 0 ]]; then
+        printf '%s\n' 'Installation failed. The previous switcher files and sudoers were restored. No session switch was requested.' >&2
+    else
+        printf '%s\n' 'Installation failed and rollback was incomplete. Keep the diagnostics and restore administrator access before proceeding.' >&2
+    fi
     printf 'Diagnostic files: %s\n' "$stage" >&2
     exit 1
 }
